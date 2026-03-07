@@ -1,6 +1,6 @@
 // displaymode - a utility for changing the display resolution on Mac OS X.
 //
-// Copyright 2019, 2020, 2021, 2022 Dean Scarff.
+// Copyright 2019-2023 Dean Scarff.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,12 +15,13 @@
 // limitations under the License.
 //
 // Compilation:
-//   clang -std=c11 -framework CoreFoundation -framework CoreGraphics -o displaymode displaymode.c
+//   clang -std=c11 -lm -framework CoreFoundation -framework CoreGraphics -o displaymode displaymode.c
 //
 // Usage (to change the resolution to 1440x900):
-//   displaymode t 1440 900
+//   displaymode t 1920x1080
 
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,7 +31,7 @@
 #include <MacTypes.h>
 
 // Name and version to display with "v" option.
-const char kProgramVersion[] = "displaymode 1.3.3";
+static const char kProgramVersion[] = "displaymode 1.4.0";
 
 // States for the main invocation "option".
 //
@@ -51,10 +52,10 @@ enum {
     kArgvOptionIndex = 1,
     kArgvWidthIndex = 2,
     kArgvHeightIndex = 3,
-    kArgvDisplayIndex = 4,
+    kArgvRefreshOrDisplayIndex = 4,
 };
 
-const uint32_t kMaxDisplays = 32;
+static const uint32_t kMaxDisplays = 32;
 
 // Represents the command-line arguments after parsing.
 struct ParsedArgs {
@@ -62,12 +63,19 @@ struct ParsedArgs {
     const char * literal_option;
     unsigned long width;
     unsigned long height;
+    double refresh_rate;  // 0.0 for any
     uint32_t display_index;
 };
 
+// Returns non-zero if "actual" is acceptable for the given specification.
+static int MatchesRefreshRate(double specified, double actual) {
+    static const double kRefreshTolerance = 0.005;
+    return specified == 0.0 || fabs(specified - actual) < kRefreshTolerance;
+}
+
 // Parses the "width height [display]" mode specification.
-void ParseMode(const int argc, const char * argv[],
-               struct ParsedArgs * parsed_args) {
+static void ParseMode(const int argc, const char * argv[],
+                      struct ParsedArgs * parsed_args) {
     if (argc <= kArgvHeightIndex) {
         parsed_args->option = kOptionInvalidMode;
         return;
@@ -91,12 +99,27 @@ void ParseMode(const int argc, const char * argv[],
         parsed_args->option = kOptionInvalidMode;
     }
 
-    if (kArgvDisplayIndex < argc) {
+    const size_t refresh_index = kArgvRefreshOrDisplayIndex;
+    size_t display_index = kArgvRefreshOrDisplayIndex;
+    if (refresh_index < argc && argv[kArgvRefreshOrDisplayIndex][0] == '@') {
+        ++display_index;
+        // Parse the optional refresh rate.
+        const char *s = argv[refresh_index] + 1;
+        char *end = NULL;
+        parsed_args->refresh_rate = strtod(s, &end);
+        if (end == s) {
+            fprintf(stderr, "Error parsing refresh rate: \"%s\"\n",
+                argv[refresh_index]);
+            parsed_args->option = kOptionInvalidMode;
+        }
+    }
+
+    if (display_index < argc) {
         parsed_args->display_index =
-            (uint32_t) strtoul(argv[kArgvDisplayIndex], NULL, 10);
+            (uint32_t) strtoul(argv[display_index], NULL, 10);
         if (errno != 0) {
             fprintf(stderr, "Error parsing display \"%s\": %s\n",
-                    argv[kArgvDisplayIndex], strerror(errno));
+                    argv[display_index], strerror(errno));
             errno = 0;
             parsed_args->option = kOptionInvalidMode;
         }
@@ -110,7 +133,7 @@ void ParseMode(const int argc, const char * argv[],
 }
 
 // Parses the command-line arguments and returns them.
-struct ParsedArgs ParseArgs(int argc, const char * argv[]) {
+static struct ParsedArgs ParseArgs(int argc, const char * argv[]) {
     struct ParsedArgs parsed_args = { 0 };
 
     if (argc <= 1) {
@@ -139,12 +162,12 @@ struct ParsedArgs ParseArgs(int argc, const char * argv[]) {
     return parsed_args;
 }
 
-const char kUsage[] =
+static const char kUsage[] =
     "Usage:\n\n"
     "  displaymode [options...]\n\n"
     "Options:\n"
-    "  t <width> <height> [display]\n"
-    "      sets the display's resolution to width x height\n\n"
+    "  t <width> <height> [@<refresh>] [display]\n"
+    "      sets the display's width, height and (optionally) refresh rate\n\n"
     "  d\n"
     "      prints available resolutions for each display\n\n"
     "  h\n"
@@ -153,12 +176,12 @@ const char kUsage[] =
     "      prints version and copyright notice\n";
 
 // Prints a message describing how to invoke the tool on the command line.
-void ShowUsage(void) {
+static void ShowUsage(void) {
     puts(kUsage);
 }
 
 // Prints the resolution and refresh rate for a display mode.
-void PrintMode(CGDisplayModeRef mode) {
+static void PrintMode(CGDisplayModeRef mode) {
     const size_t width = CGDisplayModeGetWidth(mode);
     const size_t height = CGDisplayModeGetHeight(mode);
     const double refresh_rate = CGDisplayModeGetRefreshRate(mode);
@@ -169,7 +192,7 @@ void PrintMode(CGDisplayModeRef mode) {
 }
 
 // Prints all display modes for the main display.  Returns 0 on success.
-int PrintModes(CGDirectDisplayID display) {
+static int PrintModes(CGDirectDisplayID display) {
     CGDisplayModeRef current_mode = CGDisplayCopyDisplayMode(display);
 
     CFArrayRef modes = CGDisplayCopyAllDisplayModes(display, NULL);
@@ -196,7 +219,7 @@ int PrintModes(CGDirectDisplayID display) {
     return EXIT_SUCCESS;
 }
 
-int PrintModesForAllDisplays(void) {
+static int PrintModesForAllDisplays(void) {
     CGDirectDisplayID displays[kMaxDisplays];
     uint32_t num_displays;
     CGError e =
@@ -216,7 +239,8 @@ int PrintModesForAllDisplays(void) {
 
 // Returns the display ID (arbitrary integers) corresponding to the given
 // display index (0-indexed).
-CGError GetDisplayID(uint32_t display_index, CGDirectDisplayID * display) {
+static CGError GetDisplayID(uint32_t display_index,
+                            CGDirectDisplayID * display) {
     CGDirectDisplayID displays[kMaxDisplays];
     uint32_t num_displays;
     CGError e =
@@ -237,8 +261,8 @@ CGError GetDisplayID(uint32_t display_index, CGDirectDisplayID * display) {
 // Returns the first mode whose resolution matches the width and height
 // specified in `parsed_args'.  Returns NULL if no modes matched.
 // The caller owns the returned mode.
-CGDisplayModeRef GetModeMatching(const struct ParsedArgs * parsed_args,
-                                 const CGDirectDisplayID display) {
+static CGDisplayModeRef GetModeMatching(const struct ParsedArgs * parsed_args,
+                                        const CGDirectDisplayID display) {
     CFArrayRef modes = CGDisplayCopyAllDisplayModes(display, NULL);
     const CFIndex count = CFArrayGetCount(modes);
 
@@ -250,8 +274,10 @@ CGDisplayModeRef GetModeMatching(const struct ParsedArgs * parsed_args,
             (CGDisplayModeRef) CFArrayGetValueAtIndex(modes, i);
         const size_t width = CGDisplayModeGetWidth(mode);
         const size_t height = CGDisplayModeGetHeight(mode);
+        const double refresh_rate = CGDisplayModeGetRefreshRate(mode);
         if (width == parsed_args->width &&
-            height == parsed_args->height) {
+            height == parsed_args->height &&
+            MatchesRefreshRate(parsed_args->refresh_rate, refresh_rate)) {
             matched_mode = CGDisplayModeRetain(mode);
             break;
         }
@@ -261,7 +287,7 @@ CGDisplayModeRef GetModeMatching(const struct ParsedArgs * parsed_args,
 }
 
 // Changes the resolution permanently for the user.
-int ConfigureMode(const struct ParsedArgs * parsed_args) {
+static int ConfigureMode(const struct ParsedArgs * parsed_args) {
     CGDirectDisplayID display;
     CGError e;
     if ((e = GetDisplayID(parsed_args->display_index, &display))) {
@@ -270,8 +296,15 @@ int ConfigureMode(const struct ParsedArgs * parsed_args) {
 
     CGDisplayModeRef mode = GetModeMatching(parsed_args, display);
     if (NULL == mode) {
-        fprintf(stderr, "Could not find a mode for resolution %lux%lu\n",
-                parsed_args->width, parsed_args->height);
+        if (parsed_args->refresh_rate == 0.0) {
+            fprintf(stderr, "Could not find a mode for resolution %lux%lu\n",
+                    parsed_args->width, parsed_args->height);
+        } else {
+            fprintf(stderr, "Could not find a mode for resolution %lux%lu"
+                    " @%.1f\n",
+                    parsed_args->width, parsed_args->height,
+                    parsed_args->refresh_rate);
+        }
         return -1;
     }
 
@@ -279,6 +312,8 @@ int ConfigureMode(const struct ParsedArgs * parsed_args) {
     CGDisplayModeRef original_mode = CGDisplayCopyDisplayMode(display);
     const size_t original_width = CGDisplayModeGetWidth(original_mode);
     const size_t original_height = CGDisplayModeGetHeight(original_mode);
+    const double original_refresh_rate =
+        CGDisplayModeGetRefreshRate(original_mode);
     CGDisplayModeRelease(original_mode);
 
     // Change the resolution.
@@ -297,9 +332,16 @@ int ConfigureMode(const struct ParsedArgs * parsed_args) {
     }
     CGDisplayModeRelease(mode);
 
-    printf("Changed display resolution from %zux%zu to %lux%lu\n",
-           original_width, original_height,
-           parsed_args->width, parsed_args->height);
+    if (parsed_args->refresh_rate == 0.0) {
+        printf("Changed display resolution from %zux%zu to %lux%lu\n",
+               original_width, original_height,
+               parsed_args->width, parsed_args->height);
+    } else {
+        printf("Changed display resolution from %zux%zu @%f to %lux%lu @%.1f\n",
+               original_width, original_height, original_refresh_rate,
+               parsed_args->width, parsed_args->height,
+               parsed_args->refresh_rate);
+    }
     return EXIT_SUCCESS;
 }
 
@@ -332,7 +374,7 @@ int main(int argc, const char * argv[]) {
             return PrintModesForAllDisplays();
 
         case kOptionVersion:
-            printf("%s\nCopyright 2019-2020 Dean Scarff\n", kProgramVersion);
+            printf("%s\nCopyright 2019-2023 Dean Scarff\n", kProgramVersion);
             return EXIT_SUCCESS;
 
         default:

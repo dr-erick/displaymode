@@ -1,6 +1,8 @@
 # displaymode
 
-`displaymode` is a command-line utility for changing the display resolution on Mac OS X.  It will work on Mac OS X 10.6 or later.
+`displaymode` is a command-line utility for changing the display resolution on macOS.  It will work on macOS 10.6 or later.
+
+In recent versions of macOS (e.g. macOS Ventura / v13), it's possible to set the resolution via Apple's built-in System Settings app, obviating the need for this utility.  Firstly, enable System Settings > Displays > Advanced > "Show resolutions as list", then enable "Show all resolutions".
 
 ## Installation
 
@@ -10,7 +12,7 @@ If you have Xcode (or the Xcode command line tools) installed, it's best to comp
 
 1. `git clone https://github.com/p00ya/displaymode.git`
 2. `cd displaymode`
-3. `clang -std=c11 -framework CoreFoundation -framework CoreGraphics -o displaymode displaymode.c`
+3. `clang -std=c11 -lm -framework CoreFoundation -framework CoreGraphics -o displaymode displaymode.c`
 
 ## Without Xcode
 
@@ -33,6 +35,12 @@ To change the resolution of the secondary display to 1440x900, run the command:
 
 ```
 ./displaymode t 1440 900 1
+```
+
+You can also specify a particular refresh rate:
+
+```
+./displaymode t 1440 900 @60
 ```
 
 You can get a list of active displays and available resolutions by running:
